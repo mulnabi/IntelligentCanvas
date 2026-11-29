@@ -51,55 +51,99 @@ function issueSession(deviceId, operation) {
 }
 
 const acquireEditSession = callable(['deviceId'], (uid, { artworkId, deviceId }) => {
-  return issueSession(deviceId, issue => withArtworkSession(uid, artworkId, (session, set) => {
-    if (session && session.status !== 'released') throw new HttpsError('already-exists', '다른 세션에서 편집 중입니다.')
-    return issue(session, set)
+  return issueSession(deviceId, issue => withArtworkSession(uid, artworkId, (session, _, { accountOccupied, setSessionLocks }) => {
+    if (accountOccupied || (session && session.status !== 'released')) {
+      throw new HttpsError('already-exists', '다른 세션에서 편집 중입니다.')
+    }
+    return issue(session, setSessionLocks)
   }))
 })
 
 const sessionRef = session => digest(session.sessionId).toString('hex')
+const pendingLockDetails = ({ artworkId, generation, sessionId }) => ({ artworkId, generation, sessionRef: sessionRef({ sessionId }) })
+const recoverableArtwork = data => data.publication === 'ready'
+  || (data.publication === 'pending' && data.serverVersion === 0 && !(data.layerManifest?.length))
 const getEditSessionStatus = callable(['proof', 'details'], (uid, { artworkId, proof, details }) =>
-  withArtworkSession(uid, artworkId, (session, _, { data }) => {
+  withArtworkSession(uid, artworkId, async (session, _, { data, accountOccupied, ownsAccountLock, canRecover, readBlockingPending }) => {
     const active = session?.status === 'active'
-    const held = active && holdsSession(session, proof)
+    const held = ownsAccountLock && holdsSession(session, proof)
     const response = held ? { status: 'held', localChangesPending: session.localChangesPending === true }
-      : { status: active ? 'occupied' : 'available' }
+      : { status: active || accountOccupied ? 'occupied' : 'available' }
     if (details !== true) return response
+    const blocker = !active && accountOccupied ? await readBlockingPending() : null
     return { ...response, ...(held ? { openRequestId: session.openRequestId ?? null } : {}), serverVersion: data.serverVersion ?? null,
       generation: session?.generation ?? 0, sessionRef: active ? sessionRef(session) : null,
-      canRecover: active && !held && data.publication === 'ready' }
+      canRecover: canRecover && !held && recoverableArtwork(data),
+      ...(blocker ? { blockingPending: pendingLockDetails(blocker) } : {}) }
   }))
 
-const forceRecoverEditSession = callable(['deviceId', 'confirmed', 'sessionRef', 'generation'], (uid, input) => {
+const forceRecoverEditSession = callable(
+  ['deviceId', 'confirmed', 'sessionRef', 'generation', 'expectedServerVersion', 'releasePending', 'settledReceipt'],
+  (uid, input) => {
+  const { settledReceipt } = input
   if (input.confirmed !== true || typeof input.sessionRef !== 'string' || !/^[a-f0-9]{64}$/.test(input.sessionRef)
-    || !Number.isSafeInteger(input.generation) || input.generation < 1) {
+    || !Number.isSafeInteger(input.generation) || input.generation < 1
+    || (input.expectedServerVersion !== undefined && (!Number.isSafeInteger(input.expectedServerVersion) || input.expectedServerVersion < 0))
+    || (input.releasePending !== undefined && typeof input.releasePending !== 'boolean')
+    || (settledReceipt !== undefined && (!settledReceipt || input.releasePending
+      || !id(settledReceipt.requestId) || !Number.isSafeInteger(settledReceipt.localVersion) || settledReceipt.localVersion < 1
+      || !Number.isSafeInteger(settledReceipt.serverVersion) || settledReceipt.serverVersion < 1
+      || settledReceipt.serverVersion !== input.expectedServerVersion || Object.keys(settledReceipt).length !== 3))) {
     throw new HttpsError('invalid-argument', '현재 편집 세션의 강제 복구를 확인해 주세요.')
   }
-  return issueSession(input.deviceId, issue => withArtworkSession(uid, input.artworkId, async (session, set, { tx, artwork, data }) => {
-    if (data.publication !== 'ready' || session?.status !== 'active'
+  return issueSession(input.deviceId, issue => withArtworkSession(uid, input.artworkId, async (session, _, context) => {
+    const { tx, artwork, data, canRecover, accountOccupied, setSessionLocks, releaseSessionLocks } = context
+    const changed = () => new HttpsError('failed-precondition', '편집 세션이 바뀌었습니다. 상태를 확인한 뒤 다시 선택해 주세요.')
+    const recoveryRef = artwork.collection('sessionRecoveries').doc(String(input.generation + 1))
+    const matches = result => result?.requestId === settledReceipt.requestId
+      && result.localVersion === settledReceipt.localVersion && result.serverVersion === settledReceipt.serverVersion
+    if (settledReceipt && session?.status === 'released' && !accountOccupied && session.generation === input.generation + 1
+      && data.serverVersion === input.expectedServerVersion) {
+      const previous = (await tx.get(recoveryRef)).data()
+      if (previous?.previousSessionRef === input.sessionRef && matches(previous.settledReceipt)) {
+        return { status: 'released', generation: session.generation }
+      }
+    }
+    if (!canRecover || !recoverableArtwork(data) || (data.publication === 'pending' && session.lastCommit)
+      || (input.expectedServerVersion !== undefined && data.serverVersion !== input.expectedServerVersion)
+      || (input.releasePending && data.publication !== 'pending')
       || session.generation !== input.generation || sessionRef(session) !== input.sessionRef) {
-      throw new HttpsError('failed-precondition', '편집 세션이 바뀌었습니다. 상태를 확인한 뒤 다시 선택해 주세요.')
+      throw changed()
+    }
+    if (settledReceipt) {
+      if (data.publication !== 'ready' || session.openRequestId || !matches(session.lastCommit)) throw changed()
+      const receipt = (await tx.get(artwork.collection('saveReceipts').doc(settledReceipt.requestId))).data()
+      if (receipt?.status !== 'committed' || receipt.sessionId !== session.sessionId || !matches(receipt.result)) throw changed()
     }
     if (session.openRequestId) {
       const ref = artwork.collection('saveReceipts').doc(session.openRequestId)
       const receipt = (await tx.get(ref)).data()
-      if (receipt?.status === 'prepared' && receipt.sessionId === session.sessionId) {
-        tx.update(ref, { status: 'abandoned', abandonedAt: FieldValue.serverTimestamp() })
+      if (receipt?.status !== 'prepared' || receipt.sessionId !== session.sessionId
+        || receipt.expectedServerVersion !== data.serverVersion) {
+        throw new HttpsError('failed-precondition', '이전 저장 요청 상태를 확인하지 못했습니다.')
       }
+      tx.update(ref, { status: 'abandoned', abandonedAt: FieldValue.serverTimestamp() })
     }
-    const proof = issue(session, set)
-    tx.create(artwork.collection('sessionRecoveries').doc(String(proof.generation)), {
+    const proof = issue(session, next => {
+      if (!input.releasePending && !settledReceipt) return setSessionLocks(next)
+      const { tokenHash: _tokenHash, ...released } = next
+      releaseSessionLocks({ ...released, status: 'released' })
+    })
+    tx.create(recoveryRef, {
       previousSessionRef: input.sessionRef, previousGeneration: session.generation,
       generation: proof.generation, createdAt: FieldValue.serverTimestamp(),
+      ...(settledReceipt && { settledReceipt }),
     })
-    return proof
+    return input.releasePending || settledReceipt ? { status: 'released', generation: proof.generation } : proof
   }))
 })
 
 function holderOperation(operation, fields = []) {
   return callable(['proof', ...fields], (uid, { artworkId, proof, ...input }) =>
     withArtworkSession(uid, artworkId, (session, set, context) => {
-      if (!holdsSession(session, proof)) throw new HttpsError('permission-denied', '현재 편집 세션을 확인할 수 없습니다.')
+      if (!context.ownsAccountLock || !holdsSession(session, proof)) {
+        throw new HttpsError('permission-denied', '현재 편집 세션을 확인할 수 없습니다.')
+      }
       return operation(session, set, context, input)
     }))
 }
@@ -112,21 +156,24 @@ const beginEditSessionChanges = holderOperation((session, set, { data }, { expec
   return { localChangesPending: true }
 }, ['expectedServerVersion'])
 
-const releaseEditSession = holderOperation((session, set, { data }, { confirmation }) => {
+const releaseEditSession = holderOperation((session, _, { data, releaseSessionLocks }, { confirmation, unchangedServerVersion }) => {
   if (session.localChangesPending !== false) {
     const last = session.lastCommit
-    if (session.openRequestId || !last || !confirmation
-      || confirmation.requestId !== last.requestId || confirmation.localVersion !== last.localVersion
-      || confirmation.serverVersion !== last.serverVersion || data.serverVersion !== last.serverVersion) {
+    const confirmed = last && confirmation && confirmation.requestId === last.requestId
+      && confirmation.localVersion === last.localVersion && confirmation.serverVersion === last.serverVersion
+      && data.serverVersion === last.serverVersion
+    const unchanged = !last && Number.isSafeInteger(unchangedServerVersion) && unchangedServerVersion === data.serverVersion
+    if (session.openRequestId || (!confirmed && !unchanged)) {
       throw new HttpsError('failed-precondition', '서버 동기화 확인 전에는 편집 세션을 반납할 수 없습니다.')
     }
   }
   const { tokenHash: _tokenHash, ...released } = session
-  set({ ...released, status: 'released', localChangesPending: false, updatedAt: FieldValue.serverTimestamp() })
+  releaseSessionLocks({ ...released, status: 'released', localChangesPending: false, updatedAt: FieldValue.serverTimestamp() })
   return { status: 'released' }
-}, ['confirmation'])
+}, ['confirmation', 'unchangedServerVersion'])
 
 module.exports = { acquireEditSession, getEditSessionStatus, beginEditSessionChanges, releaseEditSession, forceRecoverEditSession }
 Object.defineProperties(module.exports, {
   requireCallable: { value: callable }, holdsSession: { value: holdsSession }, validProof: { value: validProof },
+  pendingLockDetails: { value: pendingLockDetails },
 })

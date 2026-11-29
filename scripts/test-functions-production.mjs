@@ -77,7 +77,8 @@ test('production entry registers business APIs and rejects missing runtime, orig
   assert.deepEqual(Object.keys(entry).sort(), [
     'acquireEditSession', 'beginEditSessionChanges', 'createServerArtwork', 'deleteServerArtwork', 'downloadArtworkPng',
     'finalizeArtworkSave', 'forceRecoverEditSession', 'getDeletedServerArtworks', 'getEditSessionStatus', 'getServerArtwork',
-    'listArtworkRevisions', 'listServerArtworks', 'prepareArtworkSave', 'releaseEditSession', 'uploadArtworkPng',
+    'listArtworkRevisions', 'listServerArtworks', 'prepareArtworkSave', 'reconcileArtworkSave', 'releaseEditSession',
+    'uploadArtworkPng',
   ])
   assert.deepEqual(entry.uploadArtworkPng.__endpoint.region, [region])
   assert.equal(entry.uploadArtworkPng.__endpoint.serviceAccountEmail, serviceAccount)

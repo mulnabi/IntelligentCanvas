@@ -7,7 +7,9 @@ import ArtworkActions from '../components/ArtworkList/ArtworkActions'
 import { useArtworks } from '../hook/useArtworks'
 import { createArtwork, renameArtwork, deleteArtwork } from '../repositories/artworkRepository'
 import { readArtworkSync } from '../repositories/artworkSyncRepository'
+import { findPendingLocalWork } from '../repositories/recoveryDraftRepository'
 import { deleteRegisteredArtwork, downloadServerArtwork, listServerArtworks, refreshServerDeletions } from '../services/artworkSyncService'
+import { callEditSession, claimArtworkTab, getDeviceId } from '../services/editSessionService'
 import './ArtworkList.css'
 
 function ArtworkList({ uid, authLoading = false, authError = '' }) {
@@ -21,10 +23,12 @@ function ArtworkList({ uid, authLoading = false, authError = '' }) {
   const [remoteBusy, setRemoteBusy] = useState(false)
   const [catalogBusy, setCatalogBusy] = useState(false)
   const [remoteError, setRemoteError] = useState('')
+  const [pendingRecoveryBusy, setPendingRecoveryBusy] = useState(false)
   const pendingOpen = useRef(null)
   const catalogRequest = useRef({ latest: 0 })
   const deleteRequests = useRef(new Map())
   const remote = catalog?.uid === uid ? catalog.rows : []
+  const pendingLock = catalog?.uid === uid ? catalog.pendingLock : null
   const visible = new Map(remote.map(row => [row.artworkId, { ...row, width: row.widthPx, height: row.heightPx, remoteOnly: true }]))
   for (const item of artworks) {
     if (item.serverDeletedVersion) {
@@ -75,12 +79,12 @@ function ArtworkList({ uid, authLoading = false, authError = '' }) {
     const requests = catalogRequest.current
     const request = ++requests.latest
     try {
-      const page = await listServerArtworks(uid, { sort: order, cursor })
+      const page = await listServerArtworks(uid, { sort: order, cursor, includePendingLock: true })
       if (request !== requests.latest) return
       setCatalog(current => {
         const previous = cursor && current?.uid === uid ? current.rows : []
         const rows = new Map([...previous, ...page.rows].map(row => [row.artworkId, row]))
-        return { uid, rows: [...rows.values()], nextCursor: page.nextCursor }
+        return { uid, rows: [...rows.values()], nextCursor: page.nextCursor, pendingLock: page.pendingLock }
       })
     }
     catch {
@@ -157,6 +161,39 @@ function ArtworkList({ uid, authLoading = false, authError = '' }) {
     deleteRequests.current.delete(intent)
     setCatalog(current => current && { ...current, rows: current.rows.filter(row => row.artworkId !== artworkId) })
   }
+
+  const handlePendingRecovery = async () => {
+    if (!canUse || !pendingLock || pendingRecoveryBusy) return
+    const { artworkId, generation, sessionRef } = pendingLock
+    setPendingRecoveryBusy(true)
+    setRemoteError('')
+    let unlock
+    try {
+      const openLocalWork = async () => {
+        const localWork = await findPendingLocalWork(uid, artworkId)
+        if (localWork === 'unavailable') throw new Error('이 브라우저에 미동기화 작업이 남아 있어 잠금을 그대로 유지했습니다.')
+        if (localWork !== 'artwork') return false
+        navigate(`/drawing/${encodeURIComponent(artworkId)}`)
+        return true
+      }
+      if (await openLocalWork()) return
+      unlock = await claimArtworkTab(uid, artworkId)
+      if (!unlock) throw new Error('이 작품의 다른 편집 탭을 닫은 다음 다시 시도해 주세요.')
+      if (await openLocalWork()) return
+      if (!window.confirm('미완료 작품의 편집 잠금을 반납할까요? 기존 편집 권한이 종료됩니다. 다른 기기에서 서버에 저장하지 않은 그림은 이 브라우저에서 복원할 수 없습니다.')) return
+      await callEditSession('forceRecoverEditSession', artworkId, {
+        generation, sessionRef, confirmed: true, expectedServerVersion: 0, deviceId: getDeviceId(), releasePending: true,
+      }, uid)
+      setCatalog(current => current?.pendingLock?.sessionRef === sessionRef ? { ...current, pendingLock: null } : current)
+      await refreshRemote(sort)
+    } catch (error) {
+      if (error.code === 'functions/failed-precondition') await refreshRemote(sort)
+      setRemoteError(error.message || '미완료 편집 잠금을 확인하지 못했습니다.')
+    } finally {
+      unlock?.()
+      setPendingRecoveryBusy(false)
+    }
+  }
   return (
     <div className="artwork-page">
       <div className="page-top">
@@ -190,6 +227,10 @@ function ArtworkList({ uid, authLoading = false, authError = '' }) {
         <p>제목 검색은 로컬 작품과 현재까지 불러온 서버 작품에 적용됩니다.</p>
       </>}
       {remoteError && <p role="alert">{remoteError}</p>}
+      {canUse && pendingLock && <p role="status">
+        첫 서버 저장이 끝나지 않은 작품의 편집 세션이 남아 있습니다.{' '}
+        <button type="button" disabled={pendingRecoveryBusy} onClick={handlePendingRecovery}>미완료 편집 세션 확인</button>
+      </p>}
 
       {authLoading ? <p className="no-result" role="status">로그인 상태 확인 중…</p>
         : authError ? <p className="no-result" role="alert">{authError}</p>
