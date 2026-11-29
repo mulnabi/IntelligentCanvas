@@ -5,7 +5,7 @@ import { EMPTY_LAYER_CATEGORY, openLayerDocument, saveLayerChanges } from '../re
 import { canvasImageError, extractCanvasPng, hasVisiblePixels, prepareCanvas } from '../services/canvasImage'
 import { createLayerCanvas } from '../services/layerCanvas'
 import { registerPendingCanvasEditor } from '../services/pendingCanvasChanges'
-import { canWriteOpenArtwork } from '../services/editSessionService'
+import { canWriteOpenArtwork, getArtworkNavigation } from '../services/editSessionService'
 
 const loadingState = { status: 'loading', ready: false, locked: false, error: '', failure: null, layers: [], activeId: null }
 
@@ -15,8 +15,8 @@ export function useCanvasPersistence({ uid, artworkId, width, height }, canvasAp
   const [state, setState] = useState(loadingState)
   const blocker = useBlocker(useCallback(({ currentLocation, nextLocation }) =>
     (currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search)
-      && !!sessionRef.current?.dirty(), []))
-  const blockedTask = useRef(null)
+      && (sessionRef.current?.dirty() || getArtworkNavigation(uid, artworkId)?.pending() || false), [uid, artworkId]))
+  const navigationTask = useRef(null)
   const getLayerPreview = useCallback(layerId => sessionRef.current?.preview(layerId), [])
 
   useEffect(() => {
@@ -172,8 +172,11 @@ export function useCanvasPersistence({ uid, artworkId, width, height }, canvasAp
       event.preventDefault()
       event.returnValue = ''
     }
-    const onVisibility = () => { if (document.visibilityState === 'hidden' && dirty()) void flush().catch(() => {}) }
+    // Document exits can only start a best-effort local save. Keep the server session for re-entry.
+    const onPageHide = () => { if (dirty()) void flush().catch(() => {}) }
+    const onVisibility = () => { if (document.visibilityState === 'hidden') onPageHide() }
     window.addEventListener('beforeunload', onBeforeUnload)
+    window.addEventListener('pagehide', onPageHide)
     document.addEventListener('visibilitychange', onVisibility)
     void (async () => {
       try {
@@ -215,6 +218,7 @@ export function useCanvasPersistence({ uid, artworkId, width, height }, canvasAp
       renderer?.release()
       unregister?.()
       window.removeEventListener('beforeunload', onBeforeUnload)
+      window.removeEventListener('pagehide', onPageHide)
       document.removeEventListener('visibilitychange', onVisibility)
       sessionRef.current = null
     }
@@ -222,25 +226,35 @@ export function useCanvasPersistence({ uid, artworkId, width, height }, canvasAp
   }, [uid, artworkId, width, height, attempt, canvasApi, serverSnapshot])
 
   useEffect(() => {
-    if (blocker.state !== 'blocked') { blockedTask.current = null; return }
+    if (blocker.state !== 'blocked') return
     const session = sessionRef.current
-    if (!session || blockedTask.current === blocker.location.key) return
-    blockedTask.current = blocker.location.key
-    const unlock = session.lock()
+    if (!session) return
+    if (!navigationTask.current) {
+      const unlock = session.lock()
+      navigationTask.current = session.flush().then(() => getArtworkNavigation(uid, artworkId)?.finish()).finally(() => {
+        navigationTask.current = null
+        unlock()
+      })
+    }
     let active = true
-    void session.flush().then(() => { if (active) blocker.proceed() }).catch(() => {}).finally(unlock)
+    void navigationTask.current.then(() => {
+      if (active) blocker.proceed()
+    }).catch(error => {
+      if (!active) return
+      blocker.reset()
+      window.alert(error.code === 'canvas/save-failed'
+        ? '이 브라우저에 그림을 저장하지 못했습니다. 현재 화면에서 작품 목록 이동을 다시 시도해 주세요.'
+        : '서버 저장 또는 편집 잠금 반납을 확인하지 못했습니다. 이 브라우저에 저장된 그림은 보존됩니다. 연결을 확인한 뒤 작품 목록 이동을 다시 시도해 주세요.')
+    })
     return () => { active = false }
-  }, [blocker])
+  }, [blocker, uid, artworkId])
 
   const retrySave = async () => {
     const session = sessionRef.current
     if (!session) return
-    const unlock = blocker.state === 'blocked' ? session.lock() : () => {}
     try {
-      await session.flush()
-      if (blocker.state === 'blocked') blocker.proceed()
+      await (navigationTask.current ?? session.flush())
     } catch { /* 현재 Canvas와 오류 표시를 유지한다. */ }
-    finally { unlock() }
   }
   return {
     ...state,

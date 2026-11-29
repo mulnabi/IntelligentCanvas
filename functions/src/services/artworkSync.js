@@ -3,8 +3,8 @@ const { FieldPath, FieldValue, Timestamp } = require('firebase-admin/firestore')
 const { getAuth } = require('firebase-admin/auth')
 const { HttpsError } = require('firebase-functions/v2/https')
 const { getAdminApp, getAdminFirestore, getArtworkBucket: bucket } = require('../repositories/firebaseAdmin')
-const { withArtworkSession } = require('../repositories/editSessionRepository')
-const { requireCallable, holdsSession, validProof } = require('./editSessions')
+const { readAccountPendingLock, withArtworkSession } = require('../repositories/editSessionRepository')
+const { requireCallable, holdsSession, validProof, pendingLockDetails } = require('./editSessions')
 const { maxPngBytes, sha256, validatePng } = require('./syncPng')
 const { buildRevision } = require('./artworkRevisions')
 
@@ -60,7 +60,9 @@ const createServerArtwork = requireCallable(['meta'], async (uid, { artworkId, m
 function withSave(uid, data, op, editing = true) {
   if (!validId(data.requestId) || !validProof(data.proof)) throw invalid('저장 요청 또는 편집 자격 증명을 확인해 주세요.')
   return withArtworkSession(uid, data.artworkId, async (session, _, context) => {
-    if (!holdsSession(session, data.proof)) throw new HttpsError('permission-denied', '현재 세션 자격 증명이 필요합니다.')
+    if (!context.ownsAccountLock || !holdsSession(session, data.proof)) {
+      throw new HttpsError('permission-denied', '현재 세션 자격 증명이 필요합니다.')
+    }
     if (editing && session.localChangesPending !== true) throw conflict()
     if (!context.data.publication) throw conflict()
     const ref = context.artwork.collection('saveReceipts').doc(data.requestId)
@@ -171,6 +173,38 @@ const finalizeArtworkSave = requireCallable(['proof', 'requestId'], async (uid, 
   })
 })
 
+const reconcileArtworkSave = requireCallable(
+  ['requestId', 'sessionId', 'generation', 'expectedServerVersion', 'localVersion', 'meta', 'layers'],
+  async (uid, input) => {
+    const { requestId, sessionId, generation, expectedServerVersion, localVersion } = input
+    if (!validId(requestId) || !validId(sessionId) || !integer(generation, 1)
+      || !integer(expectedServerVersion, 0, Number.MAX_SAFE_INTEGER - 1) || !integer(localVersion, 1)) {
+      throw invalid('저장 요청과 편집 세대 정보를 확인해 주세요.')
+    }
+    const meta = normalizeMeta(input.meta)
+    const layers = normalizeLayers(input.layers)
+    const fingerprint = sha256(JSON.stringify({ expectedServerVersion, localVersion, meta, layers }))
+    const ref = artworkRef(uid, input.artworkId)
+    const control = ref.parent.parent.collection('editControl').doc('current')
+    return ref.firestore.runTransaction(async tx => {
+      const [artwork, receipt, session, account] = (await tx.getAll(ref, ref.collection('saveReceipts').doc(requestId),
+        ref.collection('editSession').doc('current'), control)).map(snapshot => snapshot.data())
+      if (artwork?.ownerUid !== uid || artwork.artworkId !== input.artworkId) throw missing()
+      const serverVersion = expectedServerVersion + 1
+      const matches = result => result?.requestId === requestId
+        && result.localVersion === localVersion && result.serverVersion === serverVersion
+      if (artwork.state !== 'active' || artwork.publication !== 'ready' || artwork.serverVersion !== serverVersion
+        || session?.status !== 'active' || account?.status !== 'active' || account.artworkId !== input.artworkId
+        || session.sessionId !== sessionId || account.sessionId !== sessionId
+        || session.generation !== generation || account.generation !== generation || session.deviceId !== account.deviceId
+        || session.openRequestId || receipt?.status !== 'committed' || receipt.sessionId !== sessionId
+        || !matches(receipt.result) || !matches(session.lastCommit) || receipt.fingerprint !== fingerprint
+        || JSON.stringify(normalizeMeta(artwork)) !== JSON.stringify(meta)
+        || JSON.stringify(normalizeLayers(artwork.layerManifest)) !== JSON.stringify(layers)) throw conflict()
+      return { requestId, localVersion, serverVersion }
+    }, { readOnly: true })
+  })
+
 const publicArtwork = data => ({
   artworkId: data.artworkId, title: data.title, widthPx: data.widthPx, heightPx: data.heightPx,
   backgroundColor: data.backgroundColor, serverVersion: data.serverVersion,
@@ -272,7 +306,8 @@ const cleanupArtworkStaging = requireCallable(['requestId', 'execute'], async (u
 async function listServerArtworks(request) {
   const uid = request.auth?.uid
   if (!uid) throw new HttpsError('unauthenticated', '로그인이 필요합니다.')
-  const { sort = 'updatedAt', cursor = null } = request.data ?? {}
+  const { sort = 'updatedAt', cursor = null, includePendingLock = false } = request.data ?? {}
+  if (typeof includePendingLock !== 'boolean') throw invalid('잠금 조회 옵션을 확인해 주세요.')
   if (!['updatedAt', 'createdAt', 'title'].includes(sort)) throw invalid('서버 작품 정렬을 확인해 주세요.')
   const direction = sort === 'title' ? 'asc' : 'desc'
   let query = getAdminFirestore().collection('users').doc(uid).collection('artworks')
@@ -291,8 +326,11 @@ async function listServerArtworks(request) {
     query = query.startAfter(value, cursor.id)
   }
   const pageSize = 20
-  const snap = await query.select('artworkId', 'title', 'widthPx', 'heightPx', 'backgroundColor',
-    'serverVersion', 'createdAt', 'updatedAt').limit(pageSize + 1).get()
+  const [snap, pendingLock] = await Promise.all([
+    query.select('artworkId', 'title', 'widthPx', 'heightPx', 'backgroundColor',
+      'serverVersion', 'createdAt', 'updatedAt').limit(pageSize + 1).get(),
+    includePendingLock ? readAccountPendingLock(uid) : null,
+  ])
   const page = snap.docs.slice(0, pageSize)
   let nextCursor = null
   if (snap.size > pageSize) {
@@ -301,7 +339,8 @@ async function listServerArtworks(request) {
     nextCursor = { uid, sort, id: last.id,
       value: sort === 'title' ? value : { seconds: value.seconds, nanoseconds: value.nanoseconds } }
   }
-  return { rows: page.map(doc => publicArtwork(doc.data())), nextCursor }
+  return { rows: page.map(doc => publicArtwork(doc.data())), nextCursor,
+    ...(includePendingLock ? { pendingLock: pendingLock ? pendingLockDetails(pendingLock) : null } : {}) }
 }
 
 function binary(method, operation) {
@@ -339,7 +378,7 @@ const downloadArtworkPng = binary('GET', async (uid, req, res) => {
   res.set('Cache-Control', 'no-store').type('image/png').send(bytes)
 })
 
-module.exports = { createServerArtwork, prepareArtworkSave, finalizeArtworkSave, listServerArtworks, getServerArtwork,
+module.exports = { createServerArtwork, prepareArtworkSave, finalizeArtworkSave, reconcileArtworkSave, listServerArtworks, getServerArtwork,
   deleteServerArtwork, getDeletedServerArtworks,
   listArtworkRevisions, cleanupArtworkStaging,
   uploadArtworkPng, downloadArtworkPng }

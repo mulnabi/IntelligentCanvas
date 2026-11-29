@@ -8,6 +8,25 @@ const rows = (table, uid, id) => table.where('[uid+artworkId+layerId]')
 const pending = (uid, artworkId) => ({ uid, artworkId, state: 'pending' })
 const sameEpoch = (state, proof) => state.sessionId === proof.sessionId && state.generation === proof.generation
 export const SERVER_PNG_LIMIT = 8 * 1024 * 1024
+
+export async function digestArtworkPng(blob) {
+  if (blob.size > SERVER_PNG_LIMIT) {
+    throw Object.assign(new Error('서버에 올릴 레이어 PNG는 각각 8 MiB 이하여야 합니다.'), { code: 'sync/size' })
+  }
+  const bytes = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function saveLayerManifest(layers, contents) {
+  const copies = new Map(contents.map(row => [row.layerId, row.pngBlob]))
+  const manifest = []
+  for (const { layerId, name, opacity, visible, isTemporary, category } of layers) {
+    const png = copies.get(layerId)
+    manifest.push({ layerId, name, opacity, visible, isTemporary, category,
+      image: png ? { hash: await digestArtworkPng(png), size: png.size } : null })
+  }
+  return manifest
+}
 const legacySizeMessage = '서버에 올릴 레이어 PNG는 각각 8 MiB 이하여야 합니다.'
 export const isOversizeFailure = failure => failure?.code === 'sync/size' || failure?.terminal === true && failure.message === legacySizeMessage
 
@@ -21,6 +40,24 @@ export async function canResumeVerifiedEpoch(state, proof) {
 }
 
 export const readArtworkSync = (uid, artworkId) => localDb.artworkSync.get(key(uid, artworkId))
+
+export function readPendingArtworkSave(uid, artworkId) {
+  const scope = key(uid, artworkId)
+  const { artworks, artworkSync, syncQueue, layerContents } = localDb
+  return localDb.transaction('r', [artworks, artworkSync, syncQueue, layerContents], async () => {
+    const [artwork, state, job] = await Promise.all([
+      artworks.get(scope), artworkSync.get(scope), syncQueue.get(scope),
+    ])
+    if (artwork?.state !== 'active' || state?.serverDeletedVersion || state?.failure?.revoked) return null
+    if (state) {
+      if (!job || job.sessionOnly || job.state === 'quarantined' || state.localVersion === state.ackLocalVersion) return null
+      if (state.failure?.terminal && (!isOversizeFailure(state.failure) || state.localVersion <= job.localVersion)) return null
+    } else if (artwork.updatedAt === artwork.createdAt && !await rows(layerContents, uid, artworkId).count()) {
+      return null
+    }
+    return { changedAt: artwork.updatedAt, localVersion: state?.localVersion, ackLocalVersion: state?.ackLocalVersion }
+  })
+}
 
 export async function cachedServerArtworkIds(uid) {
   const states = await localDb.artworkSync.where('[uid+artworkId]')
@@ -72,11 +109,14 @@ export async function confirmRegistration(uid, artworkId) {
 }
 
 // 기존 작품 / PNG 변경과 같은 Dexie 트랜잭션 안에서 호출한다.
-export async function noteArtworkChange(uid, artworkId) {
+export async function noteArtworkChange(uid, artworkId, { sessionOnly = false } = {}) {
   const current = await readArtworkSync(uid, artworkId)
   if (!current) return
-  await localDb.artworkSync.update(key(uid, artworkId), { localVersion: current.localVersion + 1 })
-  if (!await localDb.syncQueue.get(key(uid, artworkId))) await localDb.syncQueue.add(pending(uid, artworkId))
+  const scope = key(uid, artworkId)
+  await localDb.artworkSync.update(scope, { localVersion: current.localVersion + 1 })
+  const job = await localDb.syncQueue.get(scope)
+  if (!job) await localDb.syncQueue.add({ ...pending(uid, artworkId), ...(sessionOnly ? { sessionOnly } : {}) })
+  else if (!sessionOnly && job.sessionOnly) await localDb.syncQueue.update(scope, { sessionOnly: false })
 }
 
 export function checkSyncEpoch(state, proof) {
@@ -94,9 +134,18 @@ export async function startSyncEpoch(uid, artworkId, proof) {
     checkSyncEpoch(state, proof)
     const same = sameEpoch(state, proof)
     if (!same || state.verifiedProof !== verifiedProof) {
-      await localDb.artworkSync.update(key(uid, artworkId), { sessionId: proof.sessionId, generation: proof.generation, verifiedProof })
+      await localDb.artworkSync.update(key(uid, artworkId), { sessionId: proof.sessionId, generation: proof.generation, verifiedProof,
+        ...(!same && state.reconciledSave && { reconciledSave: null }) })
     }
-    if (!same) await noteArtworkChange(uid, artworkId)
+    if (!same) {
+      const scope = key(uid, artworkId)
+      const job = await localDb.syncQueue.get(scope)
+      // A queued revision already supplies the receipt required to release this session.
+      if (!job || job.sessionOnly || job.requestId || job.state === 'quarantined'
+        || state.localVersion <= state.ackLocalVersion) {
+        await noteArtworkChange(uid, artworkId, { sessionOnly: true })
+      }
+    }
   })
 }
 
@@ -117,6 +166,22 @@ export function freezeNextSave(uid, artworkId, proof) {
       meta: toServerMeta(artwork), layers: layers.sort((a, b) => a.sortOrder - b.sortOrder), contents }
     await localDb.syncQueue.put(job)
     return job
+  })
+}
+
+export function discardUnpreparedSessionSave(uid, artworkId, proof) {
+  const scope = key(uid, artworkId)
+  return localDb.transaction('rw', [localDb.artworkSync, localDb.syncQueue], async () => {
+    const [state, job] = await Promise.all([readArtworkSync(uid, artworkId), localDb.syncQueue.get(scope)])
+    if (!state || !sameEpoch(state, proof) || state.failure || state.serverDeletedVersion
+      || !Number.isSafeInteger(state.serverVersion)) return null
+    if (!job && state.localVersion === state.ackLocalVersion) return state.serverVersion
+    // The session marker reserves a local revision before the first edit. Only undo an unfrozen marker.
+    if (job?.sessionOnly !== true || job.state !== 'pending' || job.requestId
+      || state.localVersion !== state.ackLocalVersion + 1) return null
+    await localDb.artworkSync.update(scope, { localVersion: state.ackLocalVersion })
+    await localDb.syncQueue.delete(scope)
+    return state.serverVersion
   })
 }
 
@@ -168,6 +233,54 @@ export async function acknowledgeSave(uid, artworkId, job, receipt) {
   })
 }
 
+export function reconcileLocalReceipt(uid, artworkId, selection, checkUser, verified) {
+  const scope = key(uid, artworkId)
+  const { artworks, artworkSync, syncQueue, layers, layerContents, canvasContents } = localDb
+  return localDb.transaction(verified ? 'rw' : 'r', [artworks, artworkSync, syncQueue, layers, layerContents, canvasContents], async () => {
+    checkUser()
+    const [artwork, state, job] = await Promise.all([artworks.get(scope), artworkSync.get(scope), syncQueue.get(scope)])
+    if (artwork?.state !== 'active' || !state?.verifiedProof || state.serverDeletedVersion || artwork.serverDeletedVersion
+      || state.failure?.revoked || state.generation !== selection.generation) return null
+    const previous = job ? null : state.reconciledSave
+    const pending = job?.requestId && job.state === 'pending' && sameEpoch(state, job)
+      && state.localVersion === job.localVersion && state.ackLocalVersion < job.localVersion
+      && state.serverVersion === job.expectedServerVersion && job.expectedServerVersion + 1 === selection.serverVersion
+    const acknowledged = previous && sameEpoch(state, previous) && previous.localVersion === state.localVersion
+      && state.localVersion === state.ackLocalVersion && state.serverVersion === selection.serverVersion
+      && state.receipt?.requestId === previous.requestId && state.receipt.localVersion === state.localVersion
+      && state.receipt.serverVersion === selection.serverVersion
+    if (!pending && !acknowledged) return null
+
+    const [currentLayers, currentContents, legacy] = await Promise.all([
+      rows(layers, uid, artworkId).sortBy('sortOrder'), rows(layerContents, uid, artworkId).toArray(), canvasContents.get(scope),
+    ])
+    const { requestId, sessionId, generation, localVersion, expectedServerVersion, meta } = job ?? previous
+    const layerIds = new Set(currentLayers.map(row => row.layerId))
+    if (legacy || !currentLayers.length || currentContents.some(row => !layerIds.has(row.layerId))
+      || job?.contents.some(row => !layerIds.has(row.layerId))) throw error('로컬 레이어 또는 PNG가 저장 요청과 다릅니다.')
+    const [sessionRef, currentManifest, frozenManifest] = await Dexie.waitFor(Promise.all([
+      crypto.subtle.digest('SHA-256', new TextEncoder().encode(sessionId)),
+      saveLayerManifest(currentLayers, currentContents),
+      job ? saveLayerManifest(job.layers, job.contents) : previous.layers,
+    ]))
+    const hash = Array.from(new Uint8Array(sessionRef), byte => byte.toString(16).padStart(2, '0')).join('')
+    if (hash !== selection.sessionRef || JSON.stringify(toServerMeta(artwork)) !== JSON.stringify(meta)
+      || JSON.stringify(currentManifest) !== JSON.stringify(frozenManifest)) throw error('로컬 작업이 저장 요청과 다릅니다.')
+    const claim = { requestId, sessionId, generation, localVersion, expectedServerVersion, meta, layers: currentManifest }
+    checkUser()
+    if (!verified) return claim
+    const { receipt } = verified
+    if (JSON.stringify(verified.claim) !== JSON.stringify(claim) || receipt?.requestId !== requestId
+      || receipt.localVersion !== localVersion || receipt.serverVersion !== selection.serverVersion) return null
+    if (pending) {
+      await acknowledgeSave(uid, artworkId, job, receipt)
+      await artworkSync.update(scope, { reconciledSave: claim })
+    }
+    checkUser()
+    return receipt
+  })
+}
+
 export async function getSyncConfirmation(uid, artworkId, proof) {
   return localDb.transaction('r', localDb.artworkSync, localDb.syncQueue, async () => {
     const [state, next] = await Promise.all([readArtworkSync(uid, artworkId), localDb.syncQueue.get(key(uid, artworkId))])
@@ -186,14 +299,18 @@ export function checkDownloadTarget(artwork, state, queued) {
   }
 }
 
-export async function installServerArtwork(uid, remote, blobs, checkUser) {
+export async function installServerArtwork(uid, remote, blobs, checkUser, replaceProtected = false) {
   const { artworkId, title, widthPx: width, heightPx: height, backgroundColor, createdAt, updatedAt, serverVersion } = remote
   await localDb.transaction('rw', [localDb.artworks, localDb.layers, localDb.layerContents, localDb.artworkSync, localDb.syncQueue], async () => {
     checkUser()
     const current = await localDb.artworks.get(key(uid, artworkId))
     const state = await readArtworkSync(uid, artworkId)
-    checkDownloadTarget(current, state, await localDb.syncQueue.get(key(uid, artworkId)))
-    if (state && state.serverVersion >= serverVersion) return
+    const scope = key(uid, artworkId)
+    if (replaceProtected) await localDb.syncQueue.delete(scope)
+    else {
+      checkDownloadTarget(current, state, await localDb.syncQueue.get(scope))
+      if (state && state.serverVersion >= serverVersion) return
+    }
     await localDb.artworks.put({ uid, artworkId, title, titleNormalized: title.normalize('NFKC').toLowerCase(),
       width, height, backgroundColor, createdAt, updatedAt, state: 'active', schemaVersion: 1, deletedAt: null })
     await rows(localDb.layers, uid, artworkId).delete()
@@ -202,7 +319,8 @@ export async function installServerArtwork(uid, remote, blobs, checkUser) {
       ({ uid, artworkId, layerId, name, sortOrder, opacity, visible, isTemporary, category })))
     await localDb.layerContents.bulkPut([...blobs].map(([layerId, pngBlob]) =>
       ({ uid, artworkId, layerId, pngBlob, width, height, savedAt: updatedAt, schemaVersion: 1 })))
-    await localDb.artworkSync.put({ uid, artworkId, serverVersion, localVersion: 0, ackLocalVersion: 0 })
+    await localDb.artworkSync.put({ uid, artworkId, serverVersion, localVersion: 0, ackLocalVersion: 0,
+      ...(state?.hasRecoveryDraft ? { hasRecoveryDraft: true } : {}) })
     checkUser()
   })
 }

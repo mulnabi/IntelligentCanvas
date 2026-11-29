@@ -3,20 +3,14 @@ import { localDb } from '../db/localDb'
 import { getArtwork, scopedAuth, assertUser } from '../repositories/artworkRepository'
 import { validatePngHeader } from '../repositories/canvasRepository'
 import { acknowledgeSave, cachedServerArtworkIds, checkDownloadTarget, checkServerDeleteTarget, confirmRegistration,
-  freezeNextSave, installServerArtwork, readArtworkSync, rememberServerDeletions, replaceOversizeJob,
-  requestRegistration, SERVER_PNG_LIMIT, toServerMeta } from '../repositories/artworkSyncRepository'
-import { callEditSession, canSyncOpenArtwork, EDIT_SESSION_INVALIDATED, isConnectionFailure, rememberServerArtwork } from './editSessionService'
+  digestArtworkPng as digest, freezeNextSave, installServerArtwork, readArtworkSync, reconcileLocalReceipt, rememberServerDeletions, replaceOversizeJob,
+  requestRegistration, saveLayerManifest, SERVER_PNG_LIMIT, toServerMeta } from '../repositories/artworkSyncRepository'
+import { callEditSession, canSyncOpenArtwork, EDIT_SESSION_INVALIDATED, isConnectionFailure, readTabGrant, rememberServerArtwork } from './editSessionService'
 import { getSessionIdToken } from './authSession'
 
 const active = new Map()
 const error = (code, message) => Object.assign(new Error(message), { code })
 const conflict = () => error('sync/conflict', '서버 버전 또는 편집 권한이 변경되었습니다. 로컬 그림을 보존했습니다.')
-
-async function digest(blob) {
-  if (blob.size > SERVER_PNG_LIMIT) throw error('sync/size', '서버에 올릴 레이어 PNG는 각각 8 MiB 이하여야 합니다.')
-  const bytes = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
-  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
-}
 
 async function binary(name, uid, query, body, proof, signal) {
   const auth = await scopedAuth(uid)
@@ -60,19 +54,48 @@ export async function syncBaseline(uid, artworkId) {
   return state?.serverVersion === null ? registerServerArtwork(uid, artworkId) : state
 }
 
+export async function reconcileArtworkReceipt(uid, selection, checkContext = () => {}) {
+  const { artworkId } = selection
+  const auth = await scopedAuth(uid)
+  const checkUser = () => {
+    assertUser(auth, uid)
+    checkContext()
+  }
+  const claim = await reconcileLocalReceipt(uid, artworkId, selection, checkUser)
+  if (!claim) return null
+  const receipt = await callEditSession('reconcileArtworkSave', artworkId, claim, uid)
+  const current = await callEditSession('getEditSessionStatus', artworkId, { details: true }, uid)
+  if (!current.canRecover || current.status !== 'occupied' || current.serverVersion !== selection.serverVersion
+    || current.generation !== selection.generation || current.sessionRef !== selection.sessionRef) throw conflict()
+  const confirmed = await reconcileLocalReceipt(uid, artworkId, selection, checkUser, { claim, receipt })
+  if (!confirmed) throw conflict()
+  return confirmed
+}
+
+export async function recoverAndReleaseSettledSession(uid, selection, deviceId, receipt) {
+  const { artworkId, sessionRef, generation, serverVersion } = selection
+  const input = { sessionRef, generation, deviceId, expectedServerVersion: serverVersion, confirmed: true, settledReceipt: receipt }
+  const release = () => callEditSession('forceRecoverEditSession', artworkId, input, uid)
+  const result = await release().catch(cause => {
+    if (!isConnectionFailure(cause)) throw cause
+    // Replay the same confirmed recovery after a lost response.
+    return release()
+  })
+  if (result?.status !== 'released' || result.generation !== generation + 1) throw conflict()
+  return result
+}
+
 async function sendJob(uid, artworkId, proof, job, auth) {
   const status = await callEditSession('getEditSessionStatus', artworkId, { proof, details: true })
   if (status.status !== 'held') throw error('sync/revoked', '이전 편집 세션이 무효화되었습니다.')
   const copies = new Map(job.contents.map(row => [row.layerId, row.pngBlob]))
-  const layers = []
-  for (const { layerId, name, opacity, visible, isTemporary, category } of job.layers) {
+  for (const { layerId, name } of job.layers) {
     const png = copies.get(layerId)
     if (png?.size > SERVER_PNG_LIMIT) {
       throw error('sync/size', `“${name}” 레이어 PNG가 8 MiB 한도를 초과했습니다. 이 브라우저에 원본을 보존했습니다.`)
     }
-    layers.push({ layerId, name, opacity, visible, isTemporary, category,
-      image: png ? { hash: await digest(png), size: png.size } : null })
   }
+  const layers = await saveLayerManifest(job.layers, job.contents)
   const { requestId, expectedServerVersion, localVersion, meta } = job
   const request = { proof, requestId }
   assertUser(auth, uid)
@@ -152,12 +175,27 @@ export async function retryOversizeArtwork(uid, artworkId, proof) {
   })
 }
 
-export async function listServerArtworks(uid, { sort = 'updatedAt', cursor = null } = {}) {
+export async function listServerArtworks(uid, { sort = 'updatedAt', cursor = null, includePendingLock = false } = {}) {
   const auth = await scopedAuth(uid)
   await getSessionIdToken(auth, auth.currentUser)
   assertUser(auth, uid)
   const { functions } = await import('../config/firebaseServices')
-  const { data } = await httpsCallable(functions, 'listServerArtworks', { timeout: 10000 })({ sort, cursor })
+  const { data } = await httpsCallable(functions, 'listServerArtworks', { timeout: 10000 })({
+    sort, cursor, ...(includePendingLock ? { includePendingLock } : {}),
+  })
+  const pending = data.pendingLock
+  if (pending) {
+    const proof = readTabGrant(uid, pending.artworkId)
+    if (proof?.generation === pending.generation) {
+      try {
+        const status = await callEditSession('getEditSessionStatus', pending.artworkId, { proof }, uid)
+        if (status.status === 'held') data.pendingLock = null
+      } catch {
+        // Keep the catalog usable when the current tab's grant cannot be checked.
+        data.pendingLock = null
+      }
+    }
+  }
   assertUser(auth, uid)
   return data
 }
@@ -225,7 +263,8 @@ export async function loadServerArtworkSnapshot(uid, artworkId, signal) {
   assertUser(auth, uid)
   const { widthPx: width, heightPx: height, title, backgroundColor, serverVersion, layers } = remote
   const contents = [...blobs].map(([layerId, pngBlob]) => ({ layerId, pngBlob }))
-  return { artwork: { uid, artworkId, title, width, height, backgroundColor }, serverVersion, layers, contents }
+  return { artwork: { uid, artworkId, title, width, height, backgroundColor }, serverVersion, layers, contents,
+    createdAt: remote.createdAt, updatedAt: remote.updatedAt }
 }
 
 export async function downloadServerArtwork(uid, artworkId, signal) {

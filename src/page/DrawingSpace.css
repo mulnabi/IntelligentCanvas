@@ -10,6 +10,32 @@
   -webkit-touch-callout: default;
 }
 
+.artwork-list-button {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top));
+  left: max(12px, env(safe-area-inset-left));
+  z-index: 9;
+  padding: 6px 12px;
+  border: 1px solid #d5d5d5;
+  border-radius: 10px;
+  background: #fff;
+  color: #222;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+@media (max-width: 600px) {
+  .artwork-list-button {
+    top: calc(max(12px, env(safe-area-inset-top)) + 42px);
+  }
+}
+
+@media (max-width: 360px) {
+  .artwork-list-button {
+    left: max(8px, env(safe-area-inset-left));
+  }
+}
+
 .drawarea{
   position:fixed;
   background:#ccc;
@@ -199,11 +225,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-}
-
-.brush-opacity {
-  padding-left: 8px;
-  border-left: 1px solid #d5d5d5;
 }
 
 .brush-setting input {

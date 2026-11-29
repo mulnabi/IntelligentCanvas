@@ -34,6 +34,7 @@ const callables = {
   createServerArtwork: artworkSync.createServerArtwork,
   prepareArtworkSave: artworkSync.prepareArtworkSave,
   finalizeArtworkSave: artworkSync.finalizeArtworkSave,
+  reconcileArtworkSave: artworkSync.reconcileArtworkSave,
   listServerArtworks: artworkSync.listServerArtworks,
   getServerArtwork: artworkSync.getServerArtwork,
   deleteServerArtwork: artworkSync.deleteServerArtwork,
