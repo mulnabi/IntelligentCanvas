@@ -432,15 +432,16 @@ function DrawCanvas({
       const source = getLayerCanvas(layerId, false);
       const opacity = latestLayers.current.find(layer => layer.layerId === layerId)?.opacity;
       if (!source?.width || !source.height || !opacity) return;
-      const input = stroke ? prepareStrokeInput(stroke, opacity) : prepareLayerInput(source, opacity);
+      const review = layerReview.current;
+      const reviewing = stroke && review?.layerId === layerId && review.strokes.at(-1) === stroke;
+      const input = reviewing ? prepareStrokeInput(stroke, opacity) : prepareLayerInput(source, opacity);
       if (!input) return;
       const category = await predictCategory(input);
       if (revision !== history.current.revision || !canDraw() ||
           latestLayers.current.find(layer => layer.layerId === layerId)?.opacity !== opacity) return;
       if (!category) return;
-      const review = layerReview.current;
-      if (stroke && review?.layerId === layerId && review.strokes.at(-1) === stroke) {
-        if (category !== review.category) setReviewPrompt({ review, category });
+      if (reviewing) {
+        if (layerReview.current === review && category !== review.category) setReviewPrompt({ review, category });
         return;
       }
       setLayerCategory(layerId, category);
@@ -477,8 +478,8 @@ function DrawCanvas({
     if (!separate) {
       history.current.revision++;
       cancelPendingClassification(classificationQueue.current);
-      setLayerCategory(review.layerId, category);
       clearLayerReview();
+      scheduleLayerClassification(review.layerId);
       return;
     }
 
@@ -1214,7 +1215,7 @@ function DrawCanvas({
       layerId: layer.layerId,
       layerCanvas,
       pixels, target: e.currentTarget,
-      classificationStroke: toolInfo.tool === 'pen' && layer.category && layer.category !== EMPTY_LAYER_CATEGORY
+      classificationStroke: toolInfo.tool === 'pen' && layerReview.current?.layerId === layer.layerId
         ? { points: [{ x: pointer.x, y: pointer.y }], width: strokeSize, color: toolInfo.color, opacity }
         : null
     };
@@ -1295,6 +1296,7 @@ function DrawCanvas({
         review.baseline ??= stroke.pixels;
         review.source ??= stroke.layerCanvas.canvas;
         review.strokes.push(stroke.classificationStroke);
+        setReviewPrompt(null);
       }
     }
     onStrokeEnd(stroke.layerId, changed);

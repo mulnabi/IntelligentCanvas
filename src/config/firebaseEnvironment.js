@@ -23,8 +23,11 @@ export function resolveFirebaseEnvironment(env, pageOrigin) {
     fail('VITE_FIREBASE_MODE와 기존 VITE_USE_FIREBASE_EMULATORS 설정이 일치하지 않습니다.')
   }
   if (mode === 'emulator' && !env.DEV) fail('Emulator 모드는 개발 서버에서만 실행할 수 있습니다.')
-  if (mode === 'production' && (!env.PROD || env.DEV || value('ENABLE_PRODUCTION') !== 'true')) {
-    fail('운영 Firebase 연결이 잠겨 있습니다. 승인된 운영 빌드에만 활성화할 수 있습니다.')
+  if (mode === 'production') {
+    if (!env.PROD || env.DEV) fail('운영 Firebase 연결이 잠겨 있습니다. 운영 빌드에서만 사용할 수 있습니다.')
+    if (value('ENABLE_PRODUCTION') !== 'true') {
+      fail('운영 Firebase 연결이 잠겨 있습니다. 승인된 운영 빌드의 VITE_FIREBASE_ENABLE_PRODUCTION을 true로 설정해 주세요.')
+    }
   }
 
   const origin = parseOrigin(pageOrigin)
